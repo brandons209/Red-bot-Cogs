@@ -9,11 +9,12 @@ Six detectors funnel into one shared action pipeline (see actions.py):
   * honeypot channels (with time-in-server / role safeguards)
   * learned bot "signatures" (human-in-the-loop, weighted matching)
 
-Pure logic lives in simhash.py / signatures.py / detectors.py (unit-tested);
+Pure logic lives in simhash.py / signatures.py / detectors.py / whitelist.py (unit-tested);
 this module is the discord/redbot wiring: config, listeners, and commands.
 """
 
 import asyncio
+import logging
 import time
 from collections import deque
 from typing import Dict, Union
@@ -21,11 +22,15 @@ from typing import Dict, Union
 import discord
 from redbot.core import Config, checks, commands, modlog
 from redbot.core.commands.converter import parse_timedelta
-from redbot.core.utils.chat_formatting import humanize_timedelta
+from redbot.core.utils.chat_formatting import humanize_timedelta, pagify
 
-from . import actions, detectors, signatures
+from . import actions, detectors, signatures, whitelist
 
+log = logging.getLogger("red.brandons209.antibot")
 LOG = "[antibot] {}"
+# Red's softban bans then unbans at once to delete messages, so an unban this soon
+# (seconds) after the ban is not forgiveness.
+_SOFTBAN_GRACE = 10
 _ROLEPING_NOTICE = "\N{SHIELD} That {role} ping was from a bot and has been handled, you can safely ignore it."
 _ACTIONS = ("none", "log", "notify", "timeout", "kick", "ban", "role")
 _DETECTORS = ("spam", "join", "roleping", "spammer", "honeypot", "dmflag")
@@ -98,6 +103,9 @@ class AntiBot(commands.Cog):
             "quarantine_role": None,
             "whitelist_roles": [],
             "whitelist_channels": [],
+            "whitelist_users": {},  # user_id(str) -> {"added_by", "expires_at"}
+            "whitelist_expiry_seconds": 0,  # default for new entries (0 = never)
+            "whitelist_on_unban": False,
             "auto_learn_on_ban": True,
             "ban_dm_message": None,  # custom DM before a ban action (None = no DM)
             "locked_roles": {},  # role_id(str) -> unlock unix-ts
@@ -181,6 +189,7 @@ class AntiBot(commands.Cog):
         self._recent_texts: Dict = {}  # (guild_id, user_id) -> deque[str] (for sig learn)
         self._dm_counts: Dict = {}  # (guild_id, user_id) -> count of DMs to the bot
         self._recent_bot_dm_channels: Dict = {}  # dm_channel_id -> last bot-send ts (solicited)
+        self._recent_bans: Dict = {}  # (guild_id, user_id) -> ban ts
         self._restore_tasks: set = set()  # pending precise role-unlock tasks
 
         self._task = asyncio.create_task(self._bg_loop())
@@ -213,6 +222,38 @@ class AntiBot(commands.Cog):
     def _whitelisted(self, member, conf) -> bool:
         wl = conf.get("whitelist_roles", [])
         return bool(wl) and any(r.id in wl for r in member.roles)
+
+    def _user_exempt(self, user_id, conf) -> bool:
+        """Exempt from identity checks only; behaviour detectors still apply."""
+        return whitelist.is_active(conf.get("whitelist_users", {}).get(str(user_id)), time.time())
+
+    async def _whitelist_user(self, guild, user_id, *, added_by, seconds=None, keep_longer=False):
+        """Add or replace a user's entry and return its expiry. `seconds` None uses the
+        server default; `keep_longer` never shortens an entry that is still active."""
+        if seconds is None:
+            seconds = await self.config.guild(guild).whitelist_expiry_seconds()
+        now = time.time()
+        expires = whitelist.expiry_from(seconds, now)
+        async with self.config.guild(guild).whitelist_users() as users:
+            whitelist.prune(users, now)
+            key = str(user_id)
+            if keep_longer and key in users:
+                users[key]["expires_at"] = whitelist.later_expiry(users[key].get("expires_at"), expires)
+                return users[key]["expires_at"]
+            users[key] = {"added_by": added_by, "expires_at": expires}
+            return expires
+
+    async def _has_antibot_history(self, guild, user_id) -> bool:
+        """True if AntiBot has punished this user or has a modlog case for them. The case
+        check also covers a mod banning by hand after an alert."""
+        if await self.config.member_from_ids(guild.id, user_id).last_action_ts():
+            return True
+        try:
+            cases = await modlog.get_cases_for_member(guild, self.bot, member_id=user_id)
+        except discord.HTTPException:
+            log.warning("Failed to fetch modlog cases for %s in guild %s", user_id, guild.id, exc_info=True)
+            return False
+        return any(c.action_type.startswith("antibot_") for c in cases)
 
     def _member_verified(self, member, conf) -> bool:
         """Bound the per-message signature/spammer scans to newer accounts."""
@@ -256,9 +297,10 @@ class AntiBot(commands.Cog):
                     self._recent_texts.clear()
                 if len(self._dm_counts) > 10000:  # bound the DM-to-bot counter
                     self._dm_counts.clear()
-                for cid in [c for c, t in list(self._recent_bot_dm_channels.items())
-                            if now - t > _DM_SOLICITED_GRACE]:
+                for cid in [c for c, t in list(self._recent_bot_dm_channels.items()) if now - t > _DM_SOLICITED_GRACE]:
                     self._recent_bot_dm_channels.pop(cid, None)
+                for key in [k for k, t in list(self._recent_bans.items()) if now - t > _SOFTBAN_GRACE]:
+                    self._recent_bans.pop(key, None)
             except asyncio.CancelledError:
                 break
             except Exception as e:  # noqa: BLE001
@@ -363,6 +405,7 @@ class AntiBot(commands.Cog):
 
         if immune:
             return
+        exempt = self._user_exempt(member.id, conf)
 
         now = time.time()
 
@@ -377,7 +420,11 @@ class AntiBot(commands.Cog):
         # Discord suspected-spammer badge, on message
         sp = conf.get("spammer", {})
         if sp.get("enabled") and sp.get("check_on_message", True):
-            if getattr(message.author.public_flags, "spammer", False) and not self._member_verified(member, conf):
+            if (
+                not exempt
+                and getattr(message.author.public_flags, "spammer", False)
+                and not self._member_verified(member, conf)
+            ):
                 await actions.take_action(
                     self, guild, member, sp["action"], "Discord suspected-spammer flag", "antibot_spammer"
                 )
@@ -435,7 +482,7 @@ class AntiBot(commands.Cog):
                 return
 
         sig = conf.get("signatures", {})
-        if sig.get("enabled") and not self._member_verified(member, conf):
+        if sig.get("enabled") and not exempt and not self._member_verified(member, conf):
             feats = signatures.extract_message_features(
                 member,
                 message.content,
@@ -449,7 +496,7 @@ class AntiBot(commands.Cog):
         if await self.bot.cog_disabled_in_guild(self, guild):
             return
         conf = await self.config.guild(guild).all()
-        if not conf.get("enabled", True) or self.is_immune(member):
+        if not conf.get("enabled", True) or self.is_immune(member) or self._user_exempt(member.id, conf):
             return
 
         jc = conf.get("join", {})
@@ -505,11 +552,45 @@ class AntiBot(commands.Cog):
             if not conf.get("enabled", True):
                 continue
             sp = conf.get("spammer", {})
-            if not sp.get("enabled") or self.is_immune(member) or self._whitelisted(member, conf):
+            if (
+                not sp.get("enabled")
+                or self.is_immune(member)
+                or self._whitelisted(member, conf)
+                or self._user_exempt(member.id, conf)
+            ):
                 continue
             await actions.take_action(
                 self, guild, member, sp["action"], "Discord suspected-spammer flag (post-join)", "antibot_spammer"
             )
+
+    @commands.Cog.listener()
+    async def on_member_ban(self, guild, user):
+        self._recent_bans[(guild.id, user.id)] = time.time()
+
+    @commands.Cog.listener()
+    async def on_member_unban(self, guild, user):
+        if await self.bot.cog_disabled_in_guild(self, guild):
+            return
+        ban_ts = self._recent_bans.pop((guild.id, user.id), None)
+        if ban_ts is not None and time.time() - ban_ts < _SOFTBAN_GRACE:
+            return
+        conf = await self.config.guild(guild).all()
+        if not conf.get("whitelist_on_unban", False):
+            return
+        if not await self._has_antibot_history(guild, user.id):
+            return
+        expires = await self._whitelist_user(guild, user.id, added_by=0, keep_longer=True)
+        channel_id = conf.get("notify_channel")
+        channel = guild.get_channel_or_thread(channel_id) if channel_id else None
+        if channel is None:
+            return
+        try:
+            await channel.send(
+                f"{user} ({user.id}) was unbanned and is on the AntiBot whitelist ({_expiry_text(expires)}).",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            log.warning("Failed to post the whitelist notice in guild %s", guild.id, exc_info=True)
 
     # --- detector handlers ------------------------------------------------ #
     async def _handle_bot_dm(self, message):
@@ -534,7 +615,7 @@ class AntiBot(commands.Cog):
             dm = conf.get("dmflag", {})
             if not dm.get("enabled"):
                 continue
-            if self.is_immune(member) or self._whitelisted(member, conf):
+            if self.is_immune(member) or self._whitelisted(member, conf) or self._user_exempt(member.id, conf):
                 continue
             if dm.get("ignore_commands", True) and await self._is_bot_command(message):
                 continue
@@ -865,7 +946,7 @@ class AntiBot(commands.Cog):
 
     @antibot.group(name="whitelist")
     async def ab_whitelist(self, ctx):
-        """Manage immune roles / ignored channels."""
+        """Manage immune roles, ignored channels and whitelisted users."""
         pass
 
     @ab_whitelist.command(name="role")
@@ -882,6 +963,61 @@ class AntiBot(commands.Cog):
     ):
         """add/remove a whitelisted (ignored) channel for the content detectors."""
         await self._list_edit(ctx, "whitelist_channels", action, channel.id, channel.mention)
+
+    @ab_whitelist.command(name="user")
+    async def ab_wl_user(self, ctx, action: str, user: discord.User, *, duration: str = None):
+        """add/remove a user from the per-user whitelist.
+
+        Works with a user ID for people not in the server. Duration is optional
+        (e.g. `30d`); `never` means no expiry, and omitting it uses the server
+        default. Whitelisted users skip the identity checks (spammer badge,
+        signature match, join age, unusual DM), but cross-channel spam,
+        role-ping abuse and honeypot still apply."""
+        action = action.lower()
+        if action not in ("add", "remove"):
+            return await self._warn(ctx, "Use `add` or `remove`.")
+        if action == "add":
+            seconds = None if duration is None else _dur(duration)
+            expires = await self._whitelist_user(ctx.guild, user.id, added_by=ctx.author.id, seconds=seconds)
+            return await self._ok(ctx, f"Added {user} ({user.id}) to the whitelist ({_expiry_text(expires)}).")
+        async with self.config.guild(ctx.guild).whitelist_users() as users:
+            was_listed = whitelist.is_active(users.pop(str(user.id), None), time.time())
+        if was_listed:
+            return await self._ok(ctx, f"Removed {user} ({user.id}) from the whitelist.")
+        return await self._warn(ctx, f"{user} ({user.id}) was not on the whitelist.")
+
+    @ab_whitelist.command(name="users")
+    async def ab_wl_users(self, ctx):
+        """List active per-user whitelist entries."""
+        users = await self.config.guild(ctx.guild).whitelist_users()
+        now = time.time()
+        lines = []
+        for uid, entry in users.items():
+            if not whitelist.is_active(entry, now):
+                continue
+            added_by = entry.get("added_by", 0)
+            by = "auto" if added_by == 0 else f"by <@{added_by}>"
+            lines.append(f"<@{uid}> (`{uid}`), {by}, {_expiry_text(entry.get('expires_at'))}")
+        if not lines:
+            return await ctx.send("No active per-user whitelist entries.")
+        for page in pagify("\n".join(lines), delims=["\n"]):
+            await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
+
+    @ab_whitelist.command(name="expiry")
+    async def ab_wl_expiry(self, ctx, *, duration: str):
+        """Set the default expiry for new per-user whitelist entries (e.g. `30d`, `never`)."""
+        secs = _dur(duration)
+        await self.config.guild(ctx.guild).whitelist_expiry_seconds.set(secs)
+        text = humanize_timedelta(seconds=secs) if secs else "never"
+        await self._ok(ctx, f"Default whitelist expiry set to {text} (applies to new entries only).")
+
+    @ab_whitelist.command(name="onunban")
+    async def ab_wl_onunban(self, ctx, on_off: bool):
+        """Auto-add unbanned users to the per-user whitelist.
+
+        Only adds people AntiBot has acted on or logged a case for."""
+        await self.config.guild(ctx.guild).whitelist_on_unban.set(on_off)
+        await self._ok(ctx, f"Auto-add to whitelist on unban: {on_off}.")
 
     async def _list_edit(self, ctx, key, action, item_id, label):
         action = action.lower()
@@ -1501,6 +1637,10 @@ def build_settings_embed(guild, c, colour):
             flags.append("keep-msgs")
         return s + (f" ({', '.join(flags)})" if flags else "")
 
+    now = time.time()
+    active_users = sum(whitelist.is_active(entry, now) for entry in c["whitelist_users"].values())
+    wl_expiry = dur(c["whitelist_expiry_seconds"]) if c["whitelist_expiry_seconds"] else "never"
+
     e = discord.Embed(title=f"AntiBot settings · {guild.name}", colour=colour)
     e.description = (
         f"**Enabled:** {c['enabled']}\n"
@@ -1508,7 +1648,9 @@ def build_settings_embed(guild, c, colour):
         f"**Quarantine role:** {rl(c['quarantine_role'])} · **Auto-learn on ban:** {c['auto_learn_on_ban']}\n"
         f"**Ban DM:** {'set' if c.get('ban_dm_message') else 'none'}\n"
         f"**Whitelist roles:** {rls(c['whitelist_roles'])}\n"
-        f"**Whitelist channels:** {chs(c['whitelist_channels'])}"
+        f"**Whitelist channels:** {chs(c['whitelist_channels'])}\n"
+        f"**Whitelisted users:** {active_users} · **Default expiry:** {wl_expiry} · "
+        f"**Auto-add on unban:** {c['whitelist_on_unban']}"
     )
     sp = c["spam"]
     e.add_field(
@@ -1596,16 +1738,22 @@ def build_settings_embed(guild, c, colour):
 
 
 def _dur(s):
-    """Parse a duration string to seconds; accept 0/off/none to mean disabled.
+    """Parse a duration string to seconds; accept 0/off/none/never as 0 (disabled / no expiry).
 
     Raises BadArgument (rendered nicely by Red) instead of crashing when the
     input can't be parsed; parse_timedelta returns None for garbage input."""
-    if str(s).strip().lower() in ("0", "off", "none", "disable", "disabled"):
+    if str(s).strip().lower() in ("0", "off", "none", "never", "disable", "disabled"):
         return 0
     td = parse_timedelta(s)
     if td is None:
         raise commands.BadArgument(f"Couldn't read a duration from `{s}`; try e.g. `30s`, `5m`, `1h`, `7d`.")
     return max(0, int(td.total_seconds()))
+
+
+def _expiry_text(expires_at):
+    if expires_at is None:
+        return "never expires"
+    return f"expires <t:{int(expires_at)}:R>"
 
 
 # Module-level text helpers (thin wrappers so on_message stays readable).

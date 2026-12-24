@@ -22,6 +22,7 @@ Automated anti-bot / anti-raid moderation. Several detectors feed one shared act
 - Detectors: cross-channel spam (same message posted across many channels quickly), suspicious joins by account age, role-ping abuse with automatic role lockdown, Discord's suspected-spammer badge, honeypot channels, unusual DMs to the bot, and human-in-the-loop bot "signature" learning.
 - Per-detector actions: none, log, notify, timeout, kick, ban, or assign a quarantine role.
 - Safeguards against false positives: immunity for owner/admin/bot-owner, whitelisted roles and channels, and per-detector new-account/new-member gates.
+- Per-user whitelist for people who were unbanned or got their account back, with an optional expiry. Add people by hand, or automatically when someone AntiBot acted on or logged a case for is unbanned (off by default). It skips the spammer-badge, signature, join-age and unusual-DM checks, while spam, role-ping and honeypot still apply.
 - Modlog cases and a configurable notify channel and ping role for every action.
 - Configure by command or the interactive `[p]antibot panel`. Requires the Members and Message Content privileged intents.
 
