@@ -41,6 +41,10 @@ _PAGE_HELP = {
     "dmflag": "A new/just-joined account DMing the bot. **Detection…** for the age windows.",
     "honeypot": "Trap channels; any post triggers the action. Established/role-exempt members are spared.",
     "signatures": "Learned bot fingerprints. Tiers, weights and the store are managed via `[p]antibot sig …`.",
+    "global_wl_users": (
+        "Whitelisted users skip the spammer-badge, signature, join-age and unusual-DM checks. Spam, role-ping and "
+        "honeypot still apply. Add or remove people with `[p]antibot whitelist user add/remove`."
+    ),
 }
 
 
@@ -252,6 +256,9 @@ class AntiBotPanel(discord.ui.View):
         wlc = discord.ui.Button(label="Whitelist channels…", style=discord.ButtonStyle.secondary, row=3)
         wlc.callback = self._nav("global_wl_channels")
         self.add_item(wlc)
+        wlu = discord.ui.Button(label="Whitelist users…", style=discord.ButtonStyle.secondary, row=3)
+        wlu.callback = self._nav("global_wl_users")
+        self.add_item(wlu)
         self._add_modal_button("Ban DM…", lambda: BanDmModal(self, conf.get("ban_dm_message")), row=3)
         self._add_back()
 
@@ -274,6 +281,18 @@ class AntiBotPanel(discord.ui.View):
             default_values=self._chan_defaults(conf["whitelist_channels"]),
         )
         self._add_list_select(sel, "whitelist_channels", row=0)
+        self._add_back()
+
+    def _build_global_wl_users(self, conf):
+        self._add_toggle(
+            "Auto-add on unban",
+            conf["whitelist_on_unban"],
+            lambda v: self.cog._set_top(self.guild, "whitelist_on_unban", v),
+            row=0,
+        )
+        self._add_modal_button(
+            "Default expiry…", lambda: WhitelistExpiryModal(self, conf["whitelist_expiry_seconds"]), row=0
+        )
         self._add_back()
 
     def _build_spam(self, conf):
@@ -392,9 +411,10 @@ class AntiBotPanel(discord.ui.View):
         lines = []
         if self._notice:
             lines.append(self._notice)
-        base = self.page.split("_")[0] if self.page.startswith("global") else self.page
-        if base in _PAGE_HELP:
-            lines.append(_PAGE_HELP[base])
+        if self.page in _PAGE_HELP:
+            lines.append(_PAGE_HELP[self.page])
+        elif self.page.startswith("global"):
+            lines.append(_PAGE_HELP["global"])
         embed.description = "\n\n".join(lines) if lines else None
         return embed
 
@@ -670,4 +690,21 @@ class BanDmModal(discord.ui.Modal, title="Ban DM message"):
         value = self.message.value.strip() or None
         await self.panel.cog._set_top(self.panel.guild, "ban_dm_message", value)
         self.panel._notice = "✅ Ban DM " + ("updated." if value else "disabled.")
+        await self.panel._show(interaction)
+
+
+class WhitelistExpiryModal(discord.ui.Modal, title="Whitelist expiry"):
+    def __init__(self, panel, current):
+        super().__init__()
+        self.panel = panel
+        self.expiry = discord.ui.TextInput(label="Default expiry (e.g. 30d, 0 = never)", default=_dur_str(current))
+        self.add_item(self.expiry)
+
+    async def on_submit(self, interaction):
+        try:
+            seconds = _dur(self.expiry.value)
+        except (ValueError, commands.BadArgument):
+            return await interaction.response.send_message("Give a valid duration (e.g. `30d`).", ephemeral=True)
+        await self.panel.cog._set_top(self.panel.guild, "whitelist_expiry_seconds", seconds)
+        self.panel._notice = "✅ Default whitelist expiry updated. Applies to new entries."
         await self.panel._show(interaction)
